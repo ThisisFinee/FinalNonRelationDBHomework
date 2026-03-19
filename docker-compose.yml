@@ -1,0 +1,141 @@
+version: "3.8"
+
+services:
+  configsvr:
+    image: mongo:7.0
+    container_name: configsvr
+    networks:
+      - mongo-cluster
+    command: >
+      mongod --configsvr
+             --replSet configReplSet
+             --port 27019
+             --bind_ip_all
+    volumes:
+      - configdb:/data/db
+
+  shard1:
+    image: mongo:7.0
+    container_name: shard1
+    networks:
+      - mongo-cluster
+    command: >
+      mongod --shardsvr
+             --replSet shard1ReplSet
+             --port 27018
+             --bind_ip_all
+    volumes:
+      - shard1db:/data/db
+
+  shard2:
+    image: mongo:7.0
+    container_name: shard2
+    networks:
+      - mongo-cluster
+    command: >
+      mongod --shardsvr
+             --replSet shard2ReplSet
+             --port 27020
+             --bind_ip_all
+    volumes:
+      - shard2db:/data/db
+
+  mongo-rs-init:
+    image: mongo:7.0
+    depends_on:
+      - configsvr
+      - shard1
+      - shard2
+    networks:
+      - mongo-cluster
+    entrypoint: >
+      bash -c "
+      sleep 10 &&
+      echo 'Init config RS' &&
+      mongosh --host configsvr:27019 --eval '
+        rs.initiate({
+          _id: \"configReplSet\",
+          configsvr: true,
+          members: [{ _id: 0, host: \"configsvr:27019\" }]
+        })' &&
+      echo 'Init shard1' &&
+      mongosh --host shard1:27018 --eval '
+        rs.initiate({
+          _id: \"shard1ReplSet\",
+          members: [{ _id: 0, host: \"shard1:27018\" }]
+        })' &&
+      echo 'Init shard2' &&
+      mongosh --host shard2:27020 --eval '
+        rs.initiate({
+          _id: \"shard2ReplSet\",
+          members: [{ _id: 0, host: \"shard2:27020\" }]
+        })'
+      "
+
+  mongos:
+    image: mongo:7.0
+    container_name: mongos
+    networks:
+      - mongo-cluster
+    depends_on:
+      - configsvr
+      - shard1
+      - shard2
+      - mongo-rs-init
+    command: >
+      bash -c "
+      echo '⏳ Waiting for config RS...' &&
+      sleep 15 &&
+      mongos --configdb configReplSet/configsvr:27019 --bind_ip_all
+      "
+    ports:
+      - "27017:27017"
+
+  mongo-init:
+    image: mongo:7.0
+    depends_on:
+      - mongos
+    volumes:
+      - ./init.js:/init.js
+    networks:
+      - mongo-cluster
+    entrypoint: >
+      bash -c "
+      echo 'Waiting for mongos...' &&
+      until mongosh --host mongos:27017 --eval 'db.runCommand({ ping: 1 })'; do
+        sleep 2;
+      done &&
+      echo 'Mongo is ready' &&
+      mongosh --host mongos:27017 /init.js
+      "
+
+  mongo-seed:
+    build:
+      context: .
+      dockerfile: Dockerfile.seed
+    networks:
+      - mongo-cluster
+    container_name: mongo-seed
+    depends_on:
+      mongos:
+        condition: service_started
+      mongo-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    command: >
+      bash -c "
+      echo 'Waiting for Mongo (seed)...' &&
+      sleep 10 &&
+      poetry run python run_seed.py &&
+      echo 'Seed completed'
+      "
+
+networks:
+  mongo-cluster:
+    driver: bridge
+
+volumes:
+  configdb:
+  shard1db:
+  shard2db:
